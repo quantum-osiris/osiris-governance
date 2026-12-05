@@ -1,0 +1,225 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "OsirisAlphaBetaSyncRecordV1",
+  "description": "Append-only synchronization manifest and execution completion contract (osiris.sync.v1) between Node Beta (engineering/control plane) and Node Alpha (edge execution/measurement plane).",
+  "oneOf": [
+    {
+      "$ref": "#/definitions/SyncIntentRecord"
+    },
+    {
+      "$ref": "#/definitions/SyncCompletionRecord"
+    }
+  ],
+  "definitions": {
+    "Sha256Digest": {
+      "type": "string",
+      "pattern": "^sha256:[0-9a-f]{64}$"
+    },
+    "UtcTimestamp": {
+      "type": "string",
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d{1,9})?Z$"
+    },
+    "Transport": {
+      "type": "string",
+      "enum": [
+        "adb-usb",
+        "adb-wireless-tls",
+        "network-approved"
+      ]
+    },
+    "SyncIntentRecord": {
+      "type": "object",
+      "required": [
+        "schema",
+        "record_type",
+        "seq",
+        "prev_hash",
+        "run_id",
+        "source_node",
+        "target_node",
+        "data_class",
+        "artifact_path",
+        "artifact_sha256",
+        "source_revision",
+        "source_dirty",
+        "dirty_state_digest",
+        "build_id",
+        "transport",
+        "operation",
+        "timestamp_utc",
+        "expected_result",
+        "explicit_export_approved"
+      ],
+      "properties": {
+        "schema": {
+          "type": "string",
+          "const": "osiris.sync.v1"
+        },
+        "record_type": {
+          "type": "string",
+          "const": "intent"
+        },
+        "seq": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "prev_hash": {
+          "$ref": "#/definitions/Sha256Digest"
+        },
+        "run_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
+        },
+        "source_node": {
+          "type": "string",
+          "enum": ["node_beta", "node_alpha"]
+        },
+        "target_node": {
+          "type": "string",
+          "enum": ["node_alpha", "node_beta"]
+        },
+        "data_class": {
+          "type": "string",
+          "enum": [
+            "source_code_dnalang",
+            "android_package",
+            "runtime_config",
+            "device_observation",
+            "logs_test_results",
+            "generated_artifact",
+            "user_device_data"
+          ]
+        },
+        "artifact_path": {
+          "type": "string",
+          "minLength": 1
+        },
+        "artifact_sha256": {
+          "$ref": "#/definitions/Sha256Digest"
+        },
+        "source_revision": {
+          "type": "string",
+          "minLength": 1
+        },
+        "source_dirty": {
+          "type": "boolean"
+        },
+        "dirty_state_digest": {
+          "oneOf": [
+            { "$ref": "#/definitions/Sha256Digest" },
+            { "type": "null" }
+          ]
+        },
+        "build_id": {
+          "type": "string"
+        },
+        "transport": {
+          "$ref": "#/definitions/Transport"
+        },
+        "operation": {
+          "type": "string",
+          "enum": [
+            "deploy",
+            "collect_evidence",
+            "register_generated",
+            "explicit_export"
+          ]
+        },
+        "timestamp_utc": {
+          "$ref": "#/definitions/UtcTimestamp"
+        },
+        "expected_result": {
+          "type": "string",
+          "minLength": 1
+        },
+        "explicit_export_approved": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false
+    },
+    "SyncCompletionRecord": {
+      "type": "object",
+      "required": [
+        "schema",
+        "record_type",
+        "seq",
+        "prev_hash",
+        "intent_manifest_hash",
+        "run_id",
+        "source_node",
+        "target_node",
+        "transport",
+        "operation",
+        "timestamp_utc",
+        "actual_result",
+        "exit_status",
+        "device_observation_hash",
+        "log_hash",
+        "receipt_hash"
+      ],
+      "properties": {
+        "schema": {
+          "type": "string",
+          "const": "osiris.sync.v1"
+        },
+        "record_type": {
+          "type": "string",
+          "const": "completion"
+        },
+        "seq": {
+          "type": "integer",
+          "minimum": 2
+        },
+        "prev_hash": {
+          "$ref": "#/definitions/Sha256Digest"
+        },
+        "intent_manifest_hash": {
+          "$ref": "#/definitions/Sha256Digest"
+        },
+        "run_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
+        },
+        "source_node": {
+          "type": "string",
+          "const": "node_alpha"
+        },
+        "target_node": {
+          "type": "string",
+          "const": "node_beta"
+        },
+        "transport": {
+          "$ref": "#/definitions/Transport"
+        },
+        "operation": {
+          "type": "string",
+          "enum": [
+            "collect_evidence",
+            "reconcile_offline"
+          ]
+        },
+        "timestamp_utc": {
+          "$ref": "#/definitions/UtcTimestamp"
+        },
+        "actual_result": {
+          "type": "string",
+          "minLength": 1
+        },
+        "exit_status": {
+          "type": "integer"
+        },
+        "device_observation_hash": {
+          "$ref": "#/definitions/Sha256Digest"
+        },
+        "log_hash": {
+          "$ref": "#/definitions/Sha256Digest"
+        },
+        "receipt_hash": {
+          "$ref": "#/definitions/Sha256Digest"
+        }
+      },
+      "additionalProperties": false
+    }
+  }
+}

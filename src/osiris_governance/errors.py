@@ -127,4 +127,48 @@ class NoiselessBaselineError(GovernanceViolation):
 class PromotionRollbackError(GovernanceViolation):
     """Raised when a promoted champion exhibits performance regression or drift."""
     pass
+class SyncContractError(GovernanceViolation):
+    """Base fail-closed error for osiris.sync.v1 contract violations."""
 
+    DEFAULT_CODE = "SYNC_CONTRACT_ERROR"
+
+    def __init__(self, message: str, *, code: str | None = None, details: dict | None = None):
+        self.code = code or self.DEFAULT_CODE
+        self.details = dict(details) if details else {}
+        super().__init__(f"{self.code}: {message}")
+
+
+class SyncConflictError(SyncContractError):
+    """Raised on path/hash conflicts, evidence overwrite attempts, or evidence hash drift."""
+
+    DEFAULT_CODE = "SYNC_CONFLICT"
+
+
+class SyncQuarantineRequiredError(SyncContractError):
+    """Raised when an unknown binary on Node Alpha must be isolated in quarantine."""
+
+    DEFAULT_CODE = "QUARANTINE_REQUIRED"
+
+
+class SyncIdentityMismatchError(SyncContractError):
+    """Raised on physical device identity mismatch or unrecognized ADB transport."""
+
+    DEFAULT_CODE = "DEVICE_IDENTITY_MISMATCH"
+
+
+class SyncSecurityViolationError(SyncContractError):
+    """Raised when a path, data class, or direction violates security or authority invariants."""
+
+    DEFAULT_CODE = "SECURITY_INVARIANT_VIOLATION"
+
+
+class SyncSchemaMismatchError(SyncContractError):
+    """Raised when a manifest or ledger record carries an incompatible schema identifier."""
+
+    DEFAULT_CODE = "SCHEMA_INCOMPATIBLE"
+
+
+class SyncTransactionError(SyncContractError):
+    """Raised when a Beta -> Alpha deployment transaction violates stage ordering or verification."""
+
+    DEFAULT_CODE = "TRANSACTION_VIOLATION"
