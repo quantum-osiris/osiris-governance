@@ -20,6 +20,7 @@ import unicodedata
 import uuid
 from datetime import datetime, timezone, timedelta
 import hashlib
+import ipaddress
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -374,9 +375,21 @@ class LivLMRequestHandler(BaseHTTPRequestHandler):
             self._send_json(500, {"error": "Internal Error", "details": str(exc)})
 
 
-def run_service(host: str = "0.0.0.0", port: int = 8080):
-    """Entrypoint to run the LivLM Beta HTTP service."""
-    server_address = (host, port)
+def _require_loopback_host(host: str) -> str:
+    """WP-01: the LivLM service has no authentication, so it may only bind a loopback address."""
+    if host == "localhost":
+        return host
+    try:
+        if ipaddress.ip_address(host.strip("[]")).is_loopback:
+            return host
+    except ValueError:
+        pass
+    raise ValueError(f"refusing to bind {host!r}: LivLM service is loopback-only")
+
+
+def run_service(host: str = "127.0.0.1", port: int = 8080):
+    """Entrypoint to run the LivLM Beta HTTP service (loopback only)."""
+    server_address = (_require_loopback_host(host), port)
     httpd = HTTPServer(server_address, LivLMRequestHandler)
     print(f"Living Language Model Beta service running on http://{host}:{port}")
     try:

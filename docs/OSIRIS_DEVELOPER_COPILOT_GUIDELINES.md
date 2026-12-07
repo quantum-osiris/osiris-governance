@@ -47,12 +47,12 @@ All OSIRIS operations, scripts, CLI tools, and agent proposals must dynamically 
 
 | Operational Metric | Node Alpha (Mobile Edge Substrate) | Node Beta (Compute Workstation Substrate) |
 | :--- | :--- | :--- |
-| **Physical Platform** | Android Termux / ARM64 (Pixel 10 Pro Fold) | WSL2 Ubuntu / Windows x86_64 (Intel Core Ultra) |
-| **Hardware Acceleration** | NEON SIMD Vector Acceleration | AVX2 / AVX-VNNI Instruction Sets |
+| **Physical Platform** | Android 17 / SDK 37 Termux ARM64 (Samsung Galaxy Z Fold 8 · SM-F971U1 · SM8850) | WSL2 Ubuntu / Windows x86_64 (Intel Core Ultra 9 290HX Plus) |
+| **Hardware Acceleration** | Oryon NEON SIMD Vector Acceleration | NVIDIA GeForce RTX 5070 Ti Laptop GPU (12 GB) + AVX2 / AVX-VNNI |
 | **Thermal Ceiling** | $42^\circ\text{C}$ Maximum Operating Temperature | Unconstrained Workstation Thermal Ceiling |
 | **Execution Horizon** | Strict 300-Second Temporal Execution Lock | 1800-Second High-Throughput Execution Horizon |
-| **Primary Workload** | Local AST Parsing, Edge Lexing, Lightweight Orchestration | Qiskit Runtime QPU Dispatch & Batch Tensor Simulation |
-| **Storage & Memory** | Bounded In-Memory Buffers, Local JSONL | High-Throughput Matrix Storage, Multi-Qubit Workloads |
+| **Primary Workload** | Local AST Parsing, Edge Lexing, NEXUS IME Attested Dispatch | Qiskit Runtime QPU Dispatch, Ollama Local LLM & Batch Tensor Simulation |
+| **Storage & Memory** | 12 GB LPDDR5X (~11.35 GB usable), Bounded Buffers, RFC 8785 JSONL | 16 GB Installed / 15.4 GB Usable RAM Ceiling, High-Throughput Matrix Storage |
 
 ### 2.3. Dynamic Failover & Manifold Stability
 - **$W_2$ Metric**: Evaluates empirical counts with pure-Python stdlib or NumPy-accelerated 1D Wasserstein-2 ($W_2$) distance between physical execution outputs and logical manifold states.

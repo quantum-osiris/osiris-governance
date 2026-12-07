@@ -844,6 +844,218 @@ class SyncCompletionRecord:
         return canonical_sha256(self.canonical_bytes())
 
 
+# ---------------------------------------------------------------------------
+# Shared strict semantic validation (WP-02)
+#
+# Record creation (SyncLedger.record_intent / append_completion) and replay
+# (verify_sync_ledger) call the SAME validators, so a ledger line that could not
+# have been created can never be accepted on replay, and vice versa. No implicit
+# bool/int/str coercion: JSON true/false must be bool, integers must be int (not
+# bool), enum fields must be exact strings.
+# ---------------------------------------------------------------------------
+
+INTENT_RECORD_FIELDS: FrozenSet[str] = frozenset({
+    "schema", "record_type", "seq", "prev_hash", "run_id", "source_node", "target_node",
+    "data_class", "artifact_path", "artifact_sha256", "source_revision", "source_dirty",
+    "dirty_state_digest", "build_id", "transport", "operation", "timestamp_utc",
+    "expected_result", "explicit_export_approved",
+})
+
+COMPLETION_RECORD_FIELDS: FrozenSet[str] = frozenset({
+    "schema", "record_type", "seq", "prev_hash", "intent_manifest_hash", "run_id",
+    "source_node", "target_node", "transport", "operation", "timestamp_utc",
+    "actual_result", "exit_status", "device_observation_hash", "log_hash", "receipt_hash",
+})
+
+# Permitted intent-operation -> completion-operation transitions. A DEPLOY intent is
+# legitimately completed by COLLECT_EVIDENCE (online) or RECONCILE_OFFLINE (queued
+# Alpha receipt drained after reconnect). Anything not listed is rejected.
+ALLOWED_COMPLETION_OPERATIONS: Mapping[SyncOperation, FrozenSet[SyncOperation]] = {
+    SyncOperation.DEPLOY: frozenset({SyncOperation.COLLECT_EVIDENCE, SyncOperation.RECONCILE_OFFLINE}),
+    SyncOperation.COLLECT_EVIDENCE: frozenset({SyncOperation.COLLECT_EVIDENCE, SyncOperation.RECONCILE_OFFLINE}),
+    SyncOperation.REGISTER_GENERATED: frozenset({SyncOperation.REGISTER_GENERATED}),
+    SyncOperation.EXPLICIT_EXPORT: frozenset({SyncOperation.EXPLICIT_EXPORT}),
+    SyncOperation.RECONCILE_OFFLINE: frozenset({SyncOperation.RECONCILE_OFFLINE}),
+}
+
+
+def require_strict_bool(value: Any, field_name: str) -> bool:
+    """Accepts only real booleans (rejects 0/1, "true"/"false", None)."""
+    if type(value) is not bool:
+        raise SyncContractError(
+            f"Field '{field_name}' must be a JSON boolean, got {type(value).__name__} {value!r}.",
+            code="STRICT_BOOL_REQUIRED",
+        )
+    return value
+
+
+def require_strict_int(value: Any, field_name: str, *, code: str = "STRICT_INT_REQUIRED") -> int:
+    """Accepts only real integers (rejects bool, float, numeric strings)."""
+    if type(value) is not int:
+        raise SyncContractError(
+            f"Field '{field_name}' must be a JSON integer, got {type(value).__name__} {value!r}.",
+            code=code,
+        )
+    return value
+
+
+def require_nonempty_str(value: Any, field_name: str, *, code: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise SyncContractError(f"Field '{field_name}' must be a non-empty string.", code=code)
+    return value
+
+
+def require_enum(enum_cls: Any, value: Any, field_name: str) -> Any:
+    """Exact enum membership from a JSON string (no str() coercion of other types)."""
+    if isinstance(value, enum_cls):
+        return value
+    if not isinstance(value, str):
+        raise SyncContractError(
+            f"Field '{field_name}' must be a string enum value, got {type(value).__name__}.",
+            code="UNKNOWN_ENUM_VALUE",
+        )
+    try:
+        return enum_cls(value)
+    except ValueError as exc:
+        raise SyncContractError(f"Field '{field_name}' has unknown value {value!r}.", code="UNKNOWN_ENUM_VALUE") from exc
+
+
+def utc_instant_key(ts: str) -> Tuple[str, int]:
+    """Chronological sort key for validated UTC timestamps (exact to the nanosecond).
+
+    Plain string comparison is wrong when fractional precision differs
+    (e.g. '...:00.5Z' < '...:00Z' lexically), so seconds and fraction are compared separately.
+    """
+    validate_utc_timestamp(ts)
+    base, _, rest = ts[:-1].partition(".")
+    return base, int((rest or "0").ljust(9, "0")[:9])
+
+
+def require_chronological(previous_ts: Optional[str], ts: str) -> None:
+    if previous_ts is not None and utc_instant_key(ts) < utc_instant_key(previous_ts):
+        raise SyncContractError(
+            f"Ledger timestamp regression: {ts} < {previous_ts}.",
+            code="TIMESTAMP_REGRESSION",
+        )
+
+
+def require_exact_fields(record: Mapping[str, Any], expected: FrozenSet[str], record_type: str) -> None:
+    keys = set(record.keys())
+    missing = sorted(expected - keys)
+    extra = sorted(keys - expected)
+    if missing or extra:
+        raise SyncContractError(
+            f"{record_type} record field mismatch: missing={missing} unexpected={extra}.",
+            code="SCHEMA_FIELD_MISMATCH",
+        )
+
+
+def validate_operation_transition(intent_operation: SyncOperation, completion_operation: SyncOperation) -> None:
+    allowed = ALLOWED_COMPLETION_OPERATIONS.get(intent_operation, frozenset())
+    if completion_operation not in allowed:
+        raise SyncConflictError(
+            f"Completion operation '{completion_operation.value}' is not permitted for intent operation "
+            f"'{intent_operation.value}' (allowed: {sorted(o.value for o in allowed)}).",
+            code="OPERATION_TRANSITION_FORBIDDEN",
+        )
+
+
+def validate_intent_semantics(
+    *,
+    source_node: Any,
+    target_node: Any,
+    data_class: DataClass,
+    artifact_path: Any,
+    artifact_sha256: Any,
+    source_revision: Any,
+    build_id: Any,
+    transport: TransportKind,
+    operation: SyncOperation,
+    expected_result: Any,
+    source_dirty: Any,
+    dirty_state_digest: Any,
+    explicit_export_approved: Any,
+) -> str:
+    """Shared intent rules; returns the normalized artifact path."""
+    if not isinstance(artifact_path, str):
+        raise SyncSecurityViolationError("artifact_path must be a string.", code="UNSAFE_SYNC_PATH")
+    clean_path = validate_sync_path(artifact_path)
+    require_strict_bool(source_dirty, "source_dirty")
+    require_strict_bool(explicit_export_approved, "explicit_export_approved")
+    for name, val in (("source_node", source_node), ("target_node", target_node),
+                      ("artifact_sha256", artifact_sha256), ("build_id", build_id)):
+        if val is not None and not isinstance(val, str):
+            raise SyncContractError(f"Field '{name}' must be a string.", code="STRICT_STR_REQUIRED")
+
+    if transport == TransportKind.UNRECOGNIZED:
+        raise SyncIdentityMismatchError(
+            "Cannot record intent with an unrecognized transport.",
+            code="UNRECOGNIZED_TRANSPORT_NEW_NODE",
+        )
+
+    enforce_authority_rule(
+        data_class=data_class,
+        source_node=source_node,
+        target_node=target_node,
+        operation=operation,
+        artifact_sha256=artifact_sha256,
+        build_id=build_id,
+        explicit_export_approved=explicit_export_approved,
+    )
+
+    require_nonempty_str(source_revision, "source_revision", code="MISSING_SOURCE_REVISION")
+    require_nonempty_str(expected_result, "expected_result", code="MISSING_EXPECTED_RESULT")
+
+    # Section 5: Dirty Beta repository -> record dirty state before deployment
+    if source_dirty:
+        if dirty_state_digest is None:
+            raise SyncConflictError(
+                "Dirty Beta repository requires dirty_state_digest before deployment (Section 5).",
+                code="DIRTY_STATE_UNRECORDED",
+            )
+        validate_sha256_digest(dirty_state_digest, "dirty_state_digest")
+    elif dirty_state_digest is not None:
+        raise SyncContractError(
+            "dirty_state_digest must be None when source_dirty is False.",
+            code="UNEXPECTED_DIRTY_DIGEST",
+        )
+    return clean_path
+
+
+def validate_completion_semantics(
+    *,
+    intent_operation: SyncOperation,
+    source_node: Any,
+    target_node: Any,
+    transport: TransportKind,
+    operation: SyncOperation,
+    actual_result: Any,
+    exit_status: Any,
+    intent_manifest_hash: Any,
+    device_observation_hash: Any,
+    log_hash: Any,
+    receipt_hash: Any,
+) -> None:
+    """Shared completion rules (evidence flows Alpha -> Beta, digests strict, operation transition allowed)."""
+    validate_sha256_digest(intent_manifest_hash, "intent_manifest_hash")
+    validate_sha256_digest(device_observation_hash, "device_observation_hash")
+    validate_sha256_digest(log_hash, "log_hash")
+    validate_sha256_digest(receipt_hash, "receipt_hash")
+    if source_node != NODE_ALPHA or target_node != NODE_BETA:
+        raise SyncSecurityViolationError(
+            f"Completion evidence must flow node_alpha -> node_beta, got {source_node} -> {target_node}.",
+            code="AUTHORITY_DIRECTION_VIOLATION",
+        )
+    if transport == TransportKind.UNRECOGNIZED:
+        raise SyncIdentityMismatchError(
+            "Cannot append completion over an unrecognized transport.",
+            code="UNRECOGNIZED_TRANSPORT_NEW_NODE",
+        )
+    require_strict_int(exit_status, "exit_status", code="INVALID_EXIT_STATUS")
+    require_nonempty_str(actual_result, "actual_result", code="MISSING_ACTUAL_RESULT")
+    validate_operation_transition(intent_operation, operation)
+
+
 class SyncLedger:
     """Append-only OSIRIS-CANONICAL-JSON-V1 (RFC 8785) hash-chained ledger for osiris.sync.v1."""
 
@@ -871,6 +1083,9 @@ class SyncLedger:
 
     def is_run_completed(self, run_id: str) -> bool:
         return run_id in self._completed_runs
+
+    def intent_for_hash(self, intent_manifest_hash: str) -> Optional[SyncIntentRecord]:
+        return self._intents_by_hash.get(intent_manifest_hash)
 
     def record_intent(
         self,
@@ -901,46 +1116,26 @@ class SyncLedger:
 
         clean_path = validate_sync_path(artifact_path)
         validate_utc_timestamp(timestamp_utc)
-        if self._last_timestamp is not None and timestamp_utc < self._last_timestamp:
-            raise SyncContractError(
-                f"Ledger timestamp regression: {timestamp_utc} < {self._last_timestamp}.",
-                code="TIMESTAMP_REGRESSION",
-            )
+        require_chronological(self._last_timestamp, timestamp_utc)
+        data_class = require_enum(DataClass, data_class, "data_class")
+        transport = require_enum(TransportKind, transport, "transport")
+        operation = require_enum(SyncOperation, operation, "operation")
 
-        if transport == TransportKind.UNRECOGNIZED:
-            raise SyncIdentityMismatchError(
-                "Cannot record intent with an unrecognized transport.",
-                code="UNRECOGNIZED_TRANSPORT_NEW_NODE",
-            )
-
-        enforce_authority_rule(
-            data_class=data_class,
+        clean_path = validate_intent_semantics(
             source_node=source_node,
             target_node=target_node,
-            operation=operation,
+            data_class=data_class,
+            artifact_path=clean_path,
             artifact_sha256=artifact_sha256,
+            source_revision=source_revision,
             build_id=build_id,
+            transport=transport,
+            operation=operation,
+            expected_result=expected_result,
+            source_dirty=source_dirty,
+            dirty_state_digest=dirty_state_digest,
             explicit_export_approved=explicit_export_approved,
         )
-
-        if not isinstance(source_revision, str) or not source_revision.strip():
-            raise SyncContractError("source_revision must be non-empty.", code="MISSING_SOURCE_REVISION")
-        if not isinstance(expected_result, str) or not expected_result.strip():
-            raise SyncContractError("expected_result must be non-empty.", code="MISSING_EXPECTED_RESULT")
-
-        # Section 5: Dirty Beta repository -> record dirty state before deployment
-        if source_dirty:
-            if dirty_state_digest is None:
-                raise SyncConflictError(
-                    "Dirty Beta repository requires dirty_state_digest before deployment (Section 5).",
-                    code="DIRTY_STATE_UNRECORDED",
-                )
-            validate_sha256_digest(dirty_state_digest, "dirty_state_digest")
-        elif dirty_state_digest is not None:
-            raise SyncContractError(
-                "dirty_state_digest must be None when source_dirty is False.",
-                code="UNEXPECTED_DIRTY_DIGEST",
-            )
 
         record = SyncIntentRecord(
             run_id=run_id,
@@ -989,9 +1184,6 @@ class SyncLedger:
         """Appends execution evidence & receipt digests without mutating prior records."""
         validate_run_id(run_id)
         validate_sha256_digest(intent_manifest_hash, "intent_manifest_hash")
-        validate_sha256_digest(device_observation_hash, "device_observation_hash")
-        validate_sha256_digest(log_hash, "log_hash")
-        validate_sha256_digest(receipt_hash, "receipt_hash")
         validate_utc_timestamp(timestamp_utc)
 
         if intent_manifest_hash not in self._intents_by_hash:
@@ -1010,25 +1202,22 @@ class SyncLedger:
                 f"Completion for run_id {run_id!r} is already recorded; evidence records cannot be overwritten.",
                 code="EVIDENCE_OVERWRITE_FORBIDDEN",
             )
-        if self._last_timestamp is not None and timestamp_utc < self._last_timestamp:
-            raise SyncContractError(
-                f"Ledger timestamp regression: {timestamp_utc} < {self._last_timestamp}.",
-                code="TIMESTAMP_REGRESSION",
-            )
-        if source_node != NODE_ALPHA or target_node != NODE_BETA:
-            raise SyncSecurityViolationError(
-                f"Completion evidence must flow node_alpha -> node_beta, got {source_node} -> {target_node}.",
-                code="AUTHORITY_DIRECTION_VIOLATION",
-            )
-        if transport == TransportKind.UNRECOGNIZED:
-            raise SyncIdentityMismatchError(
-                "Cannot append completion over an unrecognized transport.",
-                code="UNRECOGNIZED_TRANSPORT_NEW_NODE",
-            )
-        if not isinstance(exit_status, int) or isinstance(exit_status, bool):
-            raise SyncContractError("exit_status must be an integer.", code="INVALID_EXIT_STATUS")
-        if not isinstance(actual_result, str) or not actual_result.strip():
-            raise SyncContractError("actual_result must be non-empty.", code="MISSING_ACTUAL_RESULT")
+        require_chronological(self._last_timestamp, timestamp_utc)
+        transport = require_enum(TransportKind, transport, "transport")
+        operation = require_enum(SyncOperation, operation, "operation")
+        validate_completion_semantics(
+            intent_operation=bound_intent.operation,
+            source_node=source_node,
+            target_node=target_node,
+            transport=transport,
+            operation=operation,
+            actual_result=actual_result,
+            exit_status=exit_status,
+            intent_manifest_hash=intent_manifest_hash,
+            device_observation_hash=device_observation_hash,
+            log_hash=log_hash,
+            receipt_hash=receipt_hash,
+        )
 
         record = SyncCompletionRecord(
             run_id=run_id,
@@ -1056,11 +1245,16 @@ class SyncLedger:
 
 
 def verify_sync_ledger(lines: Iterable[str]) -> str:
-    """Re-validates a complete osiris.sync.v1 JSONL hash chain and returns its tail digest."""
+    """Re-validates a complete osiris.sync.v1 JSONL hash chain and returns its tail digest.
+
+    Uses the same strict semantic validators as record creation (WP-02): exact field sets,
+    no bool/int coercion, exact enums, chronological timestamps, authority rules, and the
+    permitted intent -> completion operation transitions.
+    """
     expected_prev = GENESIS_DIGEST
     expected_seq = 1
     last_ts: Optional[str] = None
-    seen_intents: Dict[str, str] = {}
+    seen_intents: Dict[str, Tuple[str, SyncOperation]] = {}
     seen_runs: Dict[str, str] = {}
     completed_runs: set[str] = set()
 
@@ -1076,7 +1270,10 @@ def verify_sync_ledger(lines: Iterable[str]) -> str:
         if not isinstance(parsed, Mapping):
             raise SyncContractError("Ledger line must be a JSON object.", code="INVALID_RECORD_TYPE")
 
-        validate_schema_version(str(parsed.get("schema", "")))
+        schema = parsed.get("schema")
+        if not isinstance(schema, str):
+            raise SyncSchemaMismatchError(f"Schema field must be a string at seq {expected_seq}.", code="SCHEMA_MISMATCH")
+        validate_schema_version(schema)
 
         recanonical = canonicalize_json(parsed).decode("utf-8")
         if recanonical != stripped:
@@ -1085,9 +1282,18 @@ def verify_sync_ledger(lines: Iterable[str]) -> str:
                 code="NON_CANONICAL_JSON",
             )
 
-        if parsed.get("seq") != expected_seq:
+        rec_type = parsed.get("record_type")
+        if rec_type == "intent":
+            require_exact_fields(parsed, INTENT_RECORD_FIELDS, "intent")
+        elif rec_type == "completion":
+            require_exact_fields(parsed, COMPLETION_RECORD_FIELDS, "completion")
+        else:
+            raise SyncContractError(f"Unknown record_type {rec_type!r}.", code="UNKNOWN_RECORD_TYPE")
+
+        seq = parsed.get("seq")
+        if type(seq) is not int or seq != expected_seq:
             raise SyncContractError(
-                f"Ledger sequence gap/mismatch: expected seq={expected_seq}, got {parsed.get('seq')!r}.",
+                f"Ledger sequence gap/mismatch: expected seq={expected_seq}, got {seq!r}.",
                 code="SEQ_MISMATCH",
             )
         if parsed.get("prev_hash") != expected_prev:
@@ -1096,37 +1302,43 @@ def verify_sync_ledger(lines: Iterable[str]) -> str:
                 code="HASH_CHAIN_BROKEN",
             )
 
-        ts = validate_utc_timestamp(str(parsed.get("timestamp_utc", "")))
-        if last_ts is not None and ts < last_ts:
-            raise SyncContractError(
-                f"Timestamp regression at seq {expected_seq}: {ts} < {last_ts}.",
-                code="TIMESTAMP_REGRESSION",
-            )
+        ts = parsed.get("timestamp_utc")
+        if not isinstance(ts, str):
+            raise SyncContractError(f"timestamp_utc must be a string at seq {expected_seq}.", code="INVALID_UTC_TIMESTAMP")
+        validate_utc_timestamp(ts)
+        require_chronological(last_ts, ts)
 
-        run_id = validate_run_id(str(parsed.get("run_id", "")))
-        rec_type = parsed.get("record_type")
+        run_id = parsed.get("run_id")
+        if not isinstance(run_id, str):
+            raise SyncSecurityViolationError(f"run_id must be a string at seq {expected_seq}.", code="UNSAFE_RUN_ID")
+        validate_run_id(run_id)
         line_digest = canonical_sha256(stripped)
 
         if rec_type == "intent":
             if run_id in seen_runs:
                 raise SyncConflictError(f"Duplicate intent run_id {run_id!r}.", code="DUPLICATE_RUN_ID")
-            validate_sync_path(str(parsed.get("artifact_path", "")))
-            enforce_authority_rule(
-                data_class=DataClass(str(parsed.get("data_class", ""))),
-                source_node=str(parsed.get("source_node", "")),
-                target_node=str(parsed.get("target_node", "")),
-                operation=SyncOperation(str(parsed.get("operation", ""))),
-                artifact_sha256=str(parsed.get("artifact_sha256", "")),
-                build_id=str(parsed.get("build_id", "")),
-                explicit_export_approved=bool(parsed.get("explicit_export_approved", False)),
+            operation = require_enum(SyncOperation, parsed["operation"], "operation")
+            validate_intent_semantics(
+                source_node=parsed["source_node"],
+                target_node=parsed["target_node"],
+                data_class=require_enum(DataClass, parsed["data_class"], "data_class"),
+                artifact_path=parsed["artifact_path"],
+                artifact_sha256=parsed["artifact_sha256"],
+                source_revision=parsed["source_revision"],
+                build_id=parsed["build_id"],
+                transport=require_enum(TransportKind, parsed["transport"], "transport"),
+                operation=operation,
+                expected_result=parsed["expected_result"],
+                source_dirty=parsed["source_dirty"],
+                dirty_state_digest=parsed["dirty_state_digest"],
+                explicit_export_approved=parsed["explicit_export_approved"],
             )
-            if parsed.get("source_dirty") is True:
-                validate_sha256_digest(str(parsed.get("dirty_state_digest", "")), "dirty_state_digest")
-            seen_intents[line_digest] = run_id
+            seen_intents[line_digest] = (run_id, operation)
             seen_runs[run_id] = line_digest
-        elif rec_type == "completion":
-            intent_hash = str(parsed.get("intent_manifest_hash", ""))
-            if intent_hash not in seen_intents or seen_intents[intent_hash] != run_id:
+        else:
+            intent_hash = parsed["intent_manifest_hash"]
+            bound = seen_intents.get(intent_hash) if isinstance(intent_hash, str) else None
+            if bound is None or bound[0] != run_id:
                 raise SyncConflictError(
                     f"Completion at seq {expected_seq} references unbound intent {intent_hash!r}.",
                     code="UNBOUND_COMPLETION",
@@ -1136,12 +1348,20 @@ def verify_sync_ledger(lines: Iterable[str]) -> str:
                     f"Duplicate completion for run_id {run_id!r} at seq {expected_seq}.",
                     code="EVIDENCE_OVERWRITE_FORBIDDEN",
                 )
-            validate_sha256_digest(str(parsed.get("device_observation_hash", "")), "device_observation_hash")
-            validate_sha256_digest(str(parsed.get("log_hash", "")), "log_hash")
-            validate_sha256_digest(str(parsed.get("receipt_hash", "")), "receipt_hash")
+            validate_completion_semantics(
+                intent_operation=bound[1],
+                source_node=parsed["source_node"],
+                target_node=parsed["target_node"],
+                transport=require_enum(TransportKind, parsed["transport"], "transport"),
+                operation=require_enum(SyncOperation, parsed["operation"], "operation"),
+                actual_result=parsed["actual_result"],
+                exit_status=parsed["exit_status"],
+                intent_manifest_hash=intent_hash,
+                device_observation_hash=parsed["device_observation_hash"],
+                log_hash=parsed["log_hash"],
+                receipt_hash=parsed["receipt_hash"],
+            )
             completed_runs.add(run_id)
-        else:
-            raise SyncContractError(f"Unknown record_type {rec_type!r}.", code="UNKNOWN_RECORD_TYPE")
 
         expected_prev = line_digest
         expected_seq += 1
@@ -1444,6 +1664,8 @@ class AlphaOfflineQueue:
         validate_sha256_digest(device_observation_hash, "device_observation_hash")
         validate_sha256_digest(log_hash, "log_hash")
         validate_utc_timestamp(executed_at_utc, "executed_at_utc")
+        require_strict_int(exit_status, "exit_status", code="INVALID_EXIT_STATUS")
+        require_nonempty_str(actual_result, "actual_result", code="MISSING_ACTUAL_RESULT")
 
         receipt = LocalAlphaReceipt(
             run_id=intent.run_id,
@@ -1470,6 +1692,20 @@ class AlphaOfflineQueue:
         appended_hashes: List[str] = []
         while self._queued_receipts:
             receipt = self._queued_receipts[0]
+            # WP-02: validate manifest identity on Beta before accepting an offline receipt.
+            bound_hash = ledger.intent_hash_for_run(receipt.run_id)
+            if bound_hash is None or bound_hash != receipt.intent_manifest_hash:
+                raise SyncConflictError(
+                    f"Offline receipt for run {receipt.run_id!r} references manifest {receipt.intent_manifest_hash}, "
+                    f"but Beta's ledger binds {bound_hash}.",
+                    code="RECEIPT_MANIFEST_MISMATCH",
+                )
+            bound_intent = ledger.intent_for_hash(bound_hash)
+            if bound_intent is None or bound_intent.artifact_sha256 != receipt.artifact_sha256:
+                raise SyncTransactionError(
+                    f"Offline receipt artifact {receipt.artifact_sha256} does not match the authorized manifest artifact.",
+                    code="RECEIPT_ARTIFACT_MISMATCH",
+                )
             _, comp_hash = ledger.append_completion(
                 run_id=receipt.run_id,
                 intent_manifest_hash=receipt.intent_manifest_hash,
